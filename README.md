@@ -1,174 +1,268 @@
-# Review Collector Service
+# Парсер отзывов - Многопоточное веб-приложение
 
-Полностью функциональный многопоточный (конкурентный) сервис для сбора пользовательских отзывов с публичных источников. Приложение демонстрирует работу с несколькими подходами к сетевому взаимодействию (Spring WebFlux `WebClient`, `RestTemplate`, `FeignClient`), хранит результаты в встроенной БД H2, использует кастомные пуллы потоков, `ScheduledExecutorService` и `parallelStream()` для обработки данных.
+Полностью функциональное многопоточное веб-приложение для сбора и обработки отзывов пользователей с маркетплейсов и специализированных форумов. Демонстрирует современные практики конкурентного программирования.
 
-## Быстрый старт
+## Требования
 
-### ⚠️ Важно: Настройка JAVA_HOME
+- **JDK 17** (обязательно! Проект не будет компилироваться с Java 18+ без дополнительной настройки)
+- Доступ в интернет (для вызова публичных API)
+- Maven (встроен в проект через `mvnw`)
 
-**Если при запуске появляется ошибка "JAVA_HOME environment variable is not defined correctly":**
+> **Важно:** 
+> - Проект настроен на Java 17, но может работать с Java 18+ благодаря обновленной версии Lombok (1.18.34)
+> - Если возникают проблемы с компиляцией, убедитесь, что переменная окружения `JAVA_HOME` настроена правильно
+> - Проект использует Lombok для генерации геттеров, сеттеров и билдеров - annotation processing настроен автоматически
 
-**Вариант 1: Прямая команда (рекомендуется)**
+## Быстрый запуск (без дополнительных настроек)
+
+### Шаг 1: Запуск приложения
+
+Откройте терминал в корне проекта и выполните:
+
+**Windows (PowerShell или CMD):**
 ```powershell
-$env:JAVA_HOME = "C:\Program Files\JetBrains\PyCharm Community Edition 2023.1\jbr"
+.\mvnw.cmd spring-boot:run
 ```
 
-**Вариант 2: Использование .bat файла (если PowerShell блокирует скрипты)**
-```cmd
-setup-java-home.bat
+**Linux/Mac:**
+```bash
+./mvnw spring-boot:run
 ```
 
-**Вариант 3: PowerShell скрипт (если разрешена политика выполнения)**
-```powershell
-.\setup-java-home.ps1
-```
+Приложение автоматически:
+- Запустит встроенную базу данных H2
+- Настроит все пулы потоков
+- Поднимет REST API на `http://localhost:8080`
+- Включит планировщик задач
 
-**Если PowerShell блокирует выполнение скриптов**, используйте **Вариант 1** (прямую команду) или **Вариант 2** (.bat файл).
+**Дополнительная настройка не требуется!**
 
-**Важно:** Эта команда должна выполняться в каждом новом терминале перед запуском проекта.
+> **Примечание:** Если появится ошибка о JAVA_HOME, установите переменную окружения:
+> ```powershell
+> $env:JAVA_HOME = "путь_к_вашему_JDK"
+> ```
 
 ---
 
-1. Убедитесь, что у вас установлен JDK 17+ и открыт доступ в интернет (для вызова публичных API).
+## Последовательность действий для проверки
 
-2. В корне проекта выполните:
+### Шаг 1: Запустить проект
 
-   ```powershell
-   .\mvnw.cmd spring-boot:run
+Выполните команду запуска (см. выше). Дождитесь сообщения:
+```
+Started FinApplication in X.XXX seconds
+```
+
+### Шаг 2: Отправить POST-запрос на парсинг отзывов
+
+**Полный URL:** `http://localhost:8080/api/v1/jobs`
+
+**Метод:** `POST`
+
+**Headers:**
+```
+Content-Type: application/json
+```
+
+**Тело запроса (JSON):**
+```json
+{
+  "sourceUrl": "https://dummyjson.com/products/1"
+}
+```
+
+**Примеры выполнения запроса:**
+
+**1. Используя curl (Windows PowerShell):**
+```powershell
+curl.exe -X POST http://localhost:8080/api/v1/jobs -H "Content-Type: application/json" -d '{\"sourceUrl\": \"https://dummyjson.com/products/1\"}'
+```
+
+**2. Используя curl (Linux/Mac):**
+```bash
+curl -X POST http://localhost:8080/api/v1/jobs \
+  -H "Content-Type: application/json" \
+  -d '{"sourceUrl": "https://dummyjson.com/products/1"}'
+```
+
+**3. Используя Postman или другой HTTP-клиент:**
+- URL: `http://localhost:8080/api/v1/jobs`
+- Method: `POST`
+- Headers: `Content-Type: application/json`
+- Body (raw JSON): 
+  ```json
+  {
+    "sourceUrl": "https://dummyjson.com/products/1"
+  }
+  ```
+
+**Ожидаемый ответ:**
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "sourceUrl": "https://dummyjson.com/products/1",
+  "status": "QUEUED",
+  "message": null,
+  "createdAt": "2025-01-15T10:00:00Z",
+  "updatedAt": "2025-01-15T10:00:00Z"
+}
+```
+
+Сохраните значение `id` из ответа для проверки статуса задачи.
+
+### Шаг 3: Проверить статус задачи (опционально)
+
+**Полный URL:** `http://localhost:8080/api/v1/jobs/{id}`
+
+Замените `{id}` на идентификатор из предыдущего ответа.
+
+**Пример:**
+```
+GET http://localhost:8080/api/v1/jobs/550e8400-e29b-41d4-a716-446655440000
+```
+
+**Статусы задачи:**
+- `QUEUED` - задача в очереди
+- `RUNNING` - задача выполняется
+- `COMPLETED` - задача завершена успешно
+- `FAILED` - задача завершена с ошибкой
+
+### Шаг 4: Получить собранные отзывы
+
+**Полный URL:** `http://localhost:8080/api/v1/answer`
+
+**Метод:** `GET`
+
+**Параметры запроса (query parameters, все опциональны):**
+- `marketplace` - фильтр по маркетплейсу (например: `DummyJSON Marketplace`)
+- `sortBy` - поле для сортировки: `rating`, `author`, `reviewDate`, `collectedAt` (по умолчанию: `collectedAt`)
+- `direction` - направление сортировки: `asc` или `desc` (по умолчанию: `desc`)
+- `page` - номер страницы (по умолчанию: `0`)
+- `size` - размер страницы (по умолчанию: `20`, максимум: `100`)
+
+**Примеры запросов:**
+
+1. **Базовый запрос (все отзывы):**
+   ```
+   GET http://localhost:8080/api/v1/answer
    ```
 
-4. Приложение запустится на `http://localhost:8080`. Все необходимые зависимости (H2, пулы потоков, планировщики) поднимаются автоматически, дополнительная конфигурация не требуется.
+2. **С сортировкой по рейтингу:**
+   ```
+   GET http://localhost:8080/api/v1/answer?sortBy=rating&direction=desc&size=10
+   ```
 
-## Последовательность проверки
+3. **С фильтром по маркетплейсу:**
+   ```
+   GET http://localhost:8080/api/v1/answer?marketplace=DummyJSON Marketplace
+   ```
 
-1. **Запуск сервиса**
-   - Команда: `mvnw.cmd spring-boot:run`
+4. **С пагинацией:**
+   ```
+   GET http://localhost:8080/api/v1/answer?page=0&size=5
+   ```
 
-2. **Поставить задачу на парсинг**
-   
-   Выполните POST-запрос на полный URL:
-   
-   **URL:** `http://localhost:8080/api/v1/jobs`
-   
-   **Метод:** `POST`
-   
-   **Headers:** `Content-Type: application/json`
-   
-   **Тело запроса (JSON):**
-   
+**Пример ответа:**
+```json
+[
+  {
+    "id": "550e8400-e29b-41d4-a716-446655440001",
+    "sourceUrl": "https://dummyjson.com/products/1",
+    "marketplace": "DummyJSON Marketplace",
+    "author": "John Doe",
+    "rating": 5,
+    "content": "Great product!",
+    "reviewDate": "2024-01-15",
+    "collectedAt": "2025-01-15T10:05:00Z",
+    "sentiment": "POSITIVE",
+    "tags": ["dummyjson-marketplace"]
+  }
+]
+```
+
+### Шаг 5: Альтернативные источники данных
+
+Вы можете использовать другие источники, просто изменив `sourceUrl` в POST-запросе:
+
+1. **DummyJSON Comments (использует RestTemplate):**
    ```json
    {
-     "sourceUrl": "https://dummyjson.com/products/1"
+     "sourceUrl": "https://dummyjson.com/comments/post/5"
    }
    ```
-   
-   **Пример с использованием curl:**
-   ```bash
-   curl -X POST http://localhost:8080/api/v1/jobs \
-     -H "Content-Type: application/json" \
-     -d "{\"sourceUrl\": \"https://dummyjson.com/products/1\"}"
-   ```
-   
-   **Пример ответа:**
+
+2. **JSONPlaceholder (использует WebClient/WebFlux):**
    ```json
    {
-     "id": "550e8400-e29b-41d4-a716-446655440000",
-     "sourceUrl": "https://dummyjson.com/products/1",
-     "status": "QUEUED",
-     "message": null,
-     "createdAt": "2025-11-12T10:00:00Z",
-     "updatedAt": "2025-11-12T10:00:00Z"
+     "sourceUrl": "https://jsonplaceholder.typicode.com/posts/3"
    }
    ```
-   
-   В ответе вернётся идентификатор задачи (`id`) и статус `QUEUED`. Сохраните `id` для проверки статуса.
 
-3. **Проверить статус задачи**
-   - `GET http://localhost:8080/api/v1/jobs/{id}`
-   - Статусы: `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`.
+---
 
-4. **Получить собранные отзывы**
-   
-   Выполните GET-запрос на эндпоинт получения результатов:
-   
-   **URL:** `http://localhost:8080/api/v1/answer`
-   
-   **Метод:** `GET`
-   
-   **Параметры запроса (query parameters):**
-     - `marketplace` (опционально) — фильтр по маркетплейсу;
-     - `sortBy` (по умолчанию `collectedAt`, доступны: `rating`, `author`, `reviewDate`, `collectedAt`);
-     - `direction` (`asc`/`desc`, по умолчанию `desc`);
-     - `page` (по умолчанию `0`) — номер страницы;
-     - `size` (по умолчанию `20`, максимум `100`) — размер страницы.
-   
-   **Примеры запросов:**
-   
-   - Базовый запрос: `GET http://localhost:8080/api/v1/answer`
-   - С сортировкой: `GET http://localhost:8080/api/v1/answer?sortBy=rating&direction=desc&size=5`
-   - С фильтром: `GET http://localhost:8080/api/v1/answer?marketplace=DummyJSON Marketplace&sortBy=reviewDate`
-   - С пагинацией: `GET http://localhost:8080/api/v1/answer?page=0&size=10`
-   
-   **Пример ответа:**
-   ```json
-   [
-     {
-       "id": "550e8400-e29b-41d4-a716-446655440001",
-       "sourceUrl": "https://dummyjson.com/products/1",
-       "marketplace": "DummyJSON Marketplace",
-       "author": "John Doe",
-       "rating": 5,
-       "content": "Great product!",
-       "reviewDate": "2024-01-15",
-       "collectedAt": "2025-11-12T10:05:00Z",
-       "sentiment": "POSITIVE",
-       "tags": ["dummyjson-marketplace"]
-     }
-   ]
-   ```
+## Дополнительные возможности
 
-5. **Альтернативные источники**
-   - `https://dummyjson.com/comments/post/5` — парсер на основе `RestTemplate`.
-   - `https://jsonplaceholder.typicode.com/posts/3` — парсер на основе `WebClient`.
+### H2 Console (просмотр базы данных)
 
-   Достаточно заменить `sourceUrl` в POST-запросе.
+После запуска приложения доступна консоль H2:
 
-6. **H2 Console (опционально)**
-   - `http://localhost:8080/h2`
-   - JDBC URL: `jdbc:h2:mem:reviewsdb`
+- **URL:** `http://localhost:8080/h2`
+- **JDBC URL:** `jdbc:h2:mem:reviewsdb`
+- **Username:** `sa`
+- **Password:** (оставьте пустым)
 
-## Реализованные требования
+### Проверка логов
 
-- **Многопоточность и конкурентность**
-  - Кастомный `ExecutorService` (`collectorExecutor`) для параллельных задач.
-  - `ScheduledExecutorService` и `@Scheduled`-задача для фонового обновления источников.
-  - Потокобезопасные коллекции (`LinkedBlockingQueue`, `AtomicBoolean`, `AtomicReference`).
-  - Параллельная обработка данных (`parallelStream` + кастомный `ForkJoinPool`).
+В консоли приложения отображаются логи выполнения задач:
+- Создание задач
+- Статус парсинга
+- Количество собранных отзывов
+- Ошибки (если есть)
 
-- **Парсеры и сетевое взаимодействие**
-  - `FeignClient` (`DummyJsonFeignClient`) — получение отзывов о товарах.
-  - `RestTemplate` — сбор комментариев как отзывов.
-  - `WebClient` (WebFlux) — реактивный запрос к JSONPlaceholder.
-  - HTML/JSON разбираются через регулярный доступ и эндпоинты DummyJSON / JSONPlaceholder.
+---
 
-- **Хранение данных**
-  - Встроенная H2, Spring Data JPA, автоматическое создание схемы.
+## Реализованные требования по многопоточности
 
-- **REST API**
-  - `/api/v1/jobs` — запуск задач.
-  - `/api/v1/jobs/{id}` — мониторинг статуса.
-  - `/api/v1/answer` — получение результатов с фильтрацией/сортировкой/пагинацией.
+✅ **Кастомный ExecutorService** - `collectorExecutor` для параллельной обработки задач парсинга
 
-- **Документация**
-  - Полное описание действий проверяющего в `README.md`.
+✅ **ForkJoinPool** - используется для параллельной обработки данных через `parallelStream()` в методе получения результатов
 
-## Полезные сценарии
+✅ **@Scheduled** - аннотация используется в `ReviewRefreshScheduler` для периодического обновления данных
 
-- Повторный запуск той же ссылки автоматически очищает старые записи и записывает актуальные отзывы.
-- Планировщик (`ReviewRefreshScheduler`) периодически пере-запускает последнюю успешную задачу (при необходимости можно отключить свойством `collector.refresh-enabled=false`).
-- Через H2-консоль можно проверить данные вручную.
+✅ **ScheduledExecutorService** - кастомный планировщик для обработки очереди задач
+
+✅ **H2 база данных** - встроенная БД с автоматической инициализацией схемы через JPA
+
+✅ **REST API эндпоинты:**
+   - `POST /api/v1/jobs` - запуск задачи парсинга
+   - `GET /api/v1/jobs/{id}` - проверка статуса задачи
+   - `GET /api/v1/answer` - получение результатов с пагинацией и сортировкой
+
+✅ **parallelStream API** - используется для параллельной фильтрации, сортировки и обработки отзывов из H2
+
+✅ **Межсервисное взаимодействие:**
+   - **WebFlux (WebClient)** - `JsonPlaceholderCommentParser`
+   - **RestTemplate** - `DummyJsonCommentParser`
+   - **FeignClient** - `DummyJsonFeignClient` в `DummyJsonProductParser`
+
+✅ **Потокобезопасные структуры данных:**
+   - `LinkedBlockingQueue<UUID>` - очередь задач
+   - `AtomicBoolean` - флаг запуска планировщика
+   - `AtomicReference<String>` - последний запланированный источник
+
+---
+
+## Архитектура
+
+- **Парсеры** - реализуют интерфейс `ReviewParser`, каждый поддерживает свой тип источника
+- **Сервис сбора** - `ReviewCollectorService` управляет очередью задач и их выполнением
+- **Планировщик** - `ReviewRefreshScheduler` периодически обновляет данные
+- **Контроллер** - `ReviewController` предоставляет REST API
+- **База данных** - H2 с JPA для хранения отзывов и задач
+
+---
 
 ## Завершение работы
 
-Остановите приложение комбинацией `Ctrl+C` в терминале, где запущен `mvnw spring-boot:run`.
+Для остановки приложения нажмите `Ctrl+C` в терминале, где запущен сервис.
 

@@ -10,7 +10,6 @@ import java.net.URI;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -40,6 +39,7 @@ public class DummyJsonCommentParser implements ReviewParser {
             URI uri = URI.create(sourceUrl);
             int postId = extractPostId(uri.getPath());
             String endpoint = "https://dummyjson.com/comments/post/" + postId;
+            @SuppressWarnings("unchecked")
             Map<String, Object> response = restTemplate.getForObject(endpoint, Map.class);
             
             if (response == null) {
