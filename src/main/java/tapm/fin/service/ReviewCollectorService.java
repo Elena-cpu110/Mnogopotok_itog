@@ -7,29 +7,34 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import io.micrometer.core.instrument.Timer;
+import tapm.fin.config.MetricsConfig;
 import tapm.fin.domain.Review;
 import tapm.fin.domain.ReviewJob;
 import tapm.fin.dto.ReviewDto;
 import tapm.fin.parser.ReviewParser;
 import tapm.fin.repository.ReviewJobRepository;
 import tapm.fin.repository.ReviewRepository;
+import tapm.fin.service.TracingService;
 
 import java.net.URI;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 @Service
@@ -42,6 +47,8 @@ public class ReviewCollectorService {
     private final ReviewJobRepository jobRepository;
     private final ExecutorService collectorExecutor;
     private final ScheduledExecutorService schedulerExecutor;
+    private final MetricsConfig.ParsingMetrics parsingMetrics;
+    private final TracingService tracingService;
 
     private final BlockingQueue<UUID> jobQueue = new LinkedBlockingQueue<>();
     private final AtomicBoolean schedulerStarted = new AtomicBoolean(false);
@@ -85,40 +92,37 @@ public class ReviewCollectorService {
     }
 
     public List<ReviewDto> fetchReviews(String marketplace, String sortBy, String direction, int page, int size) {
-        List<Review> all = reviewRepository.findAll();
-        ForkJoinPool pool = new ForkJoinPool(Math.max(2, Math.min(parallelism, Runtime.getRuntime().availableProcessors() * 2)));
-        try {
-            return pool.submit(() -> all.parallelStream()
-                    .filter(buildMarketplacePredicate(marketplace))
-                    .sorted(buildComparator(sortBy, direction))
-                    .skip((long) page * size)
-                    .limit(size)
-                    .map(ReviewDto::fromEntity)
-                    .collect(Collectors.toList()))
-                    .join();
-        } finally {
-            pool.shutdown();
-        }
+        // Оптимизация: используем пагинацию на уровне БД вместо загрузки всех данных
+        Sort sort = buildSort(sortBy, direction);
+        Pageable pageable = PageRequest.of(page, size, sort);
+        
+        // Используем оптимизированный запрос с фильтрацией на уровне БД
+        Page<Review> reviewPage = reviewRepository.findByMarketplaceOptional(
+                (marketplace == null || marketplace.isBlank()) ? null : marketplace,
+                pageable
+        );
+        
+        // Преобразуем в DTO (без параллельной обработки, так как данные уже отфильтрованы и отсортированы)
+        return reviewPage.getContent().stream()
+                .map(ReviewDto::fromEntity)
+                .collect(Collectors.toList());
     }
 
-    private Predicate<Review> buildMarketplacePredicate(String marketplace) {
-        if (marketplace == null || marketplace.isBlank()) {
-            return review -> true;
-        }
-        return review -> marketplace.equalsIgnoreCase(review.getMarketplace());
-    }
-
-    private Comparator<Review> buildComparator(String sortBy, String direction) {
-        Comparator<Review> comparator = switch (sortBy == null ? "collectedAt" : sortBy) {
-            case "rating" -> Comparator.comparingInt(Review::getRating);
-            case "author" -> Comparator.comparing(Review::getAuthor, Comparator.nullsLast(String::compareToIgnoreCase));
-            case "reviewDate" -> Comparator.comparing(Review::getReviewDate, Comparator.nullsLast(Comparator.naturalOrder()));
-            default -> Comparator.comparing(Review::getCollectedAt, Comparator.nullsLast(Comparator.naturalOrder()));
+    private Sort buildSort(String sortBy, String direction) {
+        String sortField = sortBy == null ? "collectedAt" : sortBy;
+        Sort.Direction sortDirection = "desc".equalsIgnoreCase(direction) 
+                ? Sort.Direction.DESC 
+                : Sort.Direction.ASC;
+        
+        // Обработка null значений через Sort.Order с NullHandling
+        Sort.Order order = switch (sortField) {
+            case "rating" -> new Sort.Order(sortDirection, "rating");
+            case "author" -> new Sort.Order(sortDirection, "author").with(Sort.NullHandling.NULLS_LAST);
+            case "reviewDate" -> new Sort.Order(sortDirection, "reviewDate").with(Sort.NullHandling.NULLS_LAST);
+            default -> new Sort.Order(sortDirection, "collectedAt").with(Sort.NullHandling.NULLS_LAST);
         };
-        if ("desc".equalsIgnoreCase(direction)) {
-            comparator = comparator.reversed();
-        }
-        return comparator;
+        
+        return Sort.by(order);
     }
 
     private void drainQueueSafely() {
@@ -146,32 +150,72 @@ public class ReviewCollectorService {
         ReviewJob job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new IllegalArgumentException("Unknown job: " + jobId));
         updateJob(job, ReviewJob.JobStatus.RUNNING, "Parsing started");
+        
+        String marketplace = "unknown";
+        Timer.Sample timerSample = parsingMetrics.startParsingTimer();
+        
         try {
             URI uri = URI.create(job.getSourceUrl());
-            ReviewParser parser = parsers.stream()
-                    .filter(candidate -> candidate.supports(uri))
-                    .findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("Unsupported source: " + uri));
-
-            String tag = parser.marketplace().toLowerCase().replace(" ", "-");
-            List<Review> parsed = parser.parse(job.getSourceUrl());
-            if (parsed == null) {
-                parsed = List.of();
-            }
-            parsed.parallelStream().forEach(review -> {
-                if (review.getTags() == null) {
-                    review.setTags(Set.of(tag));
-                } else {
-                    review.getTags().clear();
-                    review.getTags().add(tag);
-                }
+            
+            // Трейсинг: поиск парсера
+            ReviewParser parser = tracingService.traceParsingStage("find.parser", job.getSourceUrl(), () -> {
+                return parsers.stream()
+                        .filter(candidate -> candidate.supports(uri))
+                        .findFirst()
+                        .orElseThrow(() -> new IllegalArgumentException("Unsupported source: " + uri));
             });
-            List<Review> existing = reviewRepository.findBySourceUrl(job.getSourceUrl());
-            reviewRepository.deleteAll(existing);
-            List<Review> saved = reviewRepository.saveAll(parsed);
+
+            marketplace = parser.marketplace();
+            String tag = marketplace.toLowerCase().replace(" ", "-");
+            
+            // Трейсинг: парсинг данных
+            List<Review> parsed = tracingService.traceParsingStage("parse.data", job.getSourceUrl(), () -> {
+                List<Review> reviews = parser.parse(job.getSourceUrl());
+                return reviews == null ? List.of() : reviews;
+            });
+            
+            // Трейсинг: обработка тегов
+            tracingService.traceParsingStage("process.tags", job.getSourceUrl(), () -> {
+                // Оптимизация: используем обычный stream вместо parallelStream для модификации объектов
+                // Set не является потокобезопасным для модификации, поэтому parallelStream может вызвать проблемы
+                parsed.forEach(review -> {
+                    if (review.getTags() == null) {
+                        review.setTags(Set.of(tag));
+                    } else {
+                        review.getTags().clear();
+                        review.getTags().add(tag);
+                    }
+                });
+            });
+            
+            // Трейсинг: сохранение в БД
+            List<Review> existing = tracingService.traceParsingStage("find.existing", job.getSourceUrl(), () -> {
+                return reviewRepository.findBySourceUrl(job.getSourceUrl());
+            });
+            
+            tracingService.traceParsingStage("delete.existing", job.getSourceUrl(), () -> {
+                reviewRepository.deleteAll(existing);
+            });
+            
+            List<Review> saved = tracingService.traceParsingStage("save.reviews", job.getSourceUrl(), () -> {
+                return reviewRepository.saveAll(parsed);
+            });
+            
+            // Записываем метрики
+            parsingMetrics.recordParsingDuration(timerSample, marketplace);
+            parsingMetrics.incrementSuccessfulParsing(marketplace);
+            if (saved.size() > 0) {
+                parsingMetrics.incrementRecordsSaved(saved.size(), marketplace);
+            }
+            
             updateJob(job, ReviewJob.JobStatus.COMPLETED, "Collected " + saved.size() + " reviews");
             log.info("Job {} completed with {} reviews", jobId, saved.size());
         } catch (Exception e) {
+            // Записываем метрики для неудачного парсинга
+            parsingMetrics.recordParsingDuration(timerSample, marketplace);
+            String errorType = e.getClass().getSimpleName();
+            parsingMetrics.incrementFailedParsing(marketplace, errorType);
+            
             log.error("Job {} failed: {}", jobId, e.getMessage());
             updateJob(job, ReviewJob.JobStatus.FAILED, e.getMessage());
         }

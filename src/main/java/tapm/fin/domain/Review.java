@@ -12,7 +12,9 @@ import java.util.UUID;
 @Entity
 @Table(name = "reviews", indexes = {
         @Index(name = "idx_reviews_source_url", columnList = "sourceUrl"),
-        @Index(name = "idx_reviews_collected_at", columnList = "collectedAt")
+        @Index(name = "idx_reviews_collected_at", columnList = "collectedAt"),
+        @Index(name = "idx_reviews_marketplace", columnList = "marketplace"),
+        @Index(name = "idx_reviews_rating", columnList = "rating")
 })
 @Getter
 @Setter
